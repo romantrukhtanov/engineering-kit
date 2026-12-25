@@ -1,0 +1,1 @@
+export const firstSize = (sizes: number[]) => sizes[0]!;

@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1012 140" fill="#000000" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif">
+  <title>How work flows</title>
+  <desc>Clarify, research, plan, build and review. Ask the owner before opening a pull request.</desc>
+  <rect width="1012" height="140" fill="#FFFFFF"/>
+  <path stroke="#888888" stroke-width="2" d="M0 66H936" />
+  <g transform="translate(0 66)">
+    <circle cx="76" r="6"/>
+    <circle cx="220" r="6"/>
+    <circle cx="364" r="6"/>
+    <circle cx="508" r="6"/>
+    <circle cx="652" r="7"/>
+    <g transform="translate(796 0)">
+      <circle r="11"/>
+      <path d="M-5 0l3 3 7-7" fill="none" stroke="#FFFFFF" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <circle cx="940" r="7" fill="#FFFFFF" stroke="#000000" stroke-width="2"/>
+  </g>
+  <g text-anchor="middle" font-weight="700" font-size="20" letter-spacing="-.5">
+    <text x="76" y="42">Clarify</text>
+    <text x="220" y="42">Research</text>
+    <text x="364" y="42">Plan</text>
+    <text x="508" y="42">Build</text>
+    <text x="652" y="42">Review</text>
+    <text x="796" y="42">Approval</text>
+    <text x="940" y="42">Pull request</text>
+  </g>
+  <g text-anchor="middle" font-size="17">
+    <text x="76" y="105">Settle scope</text>
+    <text x="220" y="105">Map the code</text>
+    <text x="364" y="105">Pick tests</text>
+    <text x="508" y="105">Write and test</text>
+    <text x="652" y="105">Switch models</text>
+    <text x="796" y="105">Ask the owner</text>
+    <text x="940" y="105">Open it last</text>
+  </g>
+</svg>

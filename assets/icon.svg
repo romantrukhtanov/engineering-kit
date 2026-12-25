@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="512" height="512" fill="#FFFFFF">
+  <title>Engineering Kit</title>
+  <rect width="128" height="128" rx="29" fill="#000000"/>
+  <path d="M13 60Q13 39 34 39H62Q82 39 82 59V69Q98 66 96 52Q78 48 81 25Q96 26 101 38Q107 29 119 31Q119 47 106 53C107 87 85 103 53 103Q13 103 13 72Z"/>
+  <path d="M30 57L42 68 30 79M52 79H67" fill="none" stroke="#000000" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M41 32C38 23 24 28 24 19C24 10 43 11 47 32ZM51 31C51 15 64 8 68 16C72 25 58 22 55 32Z"/>
+</svg>

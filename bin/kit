@@ -1,0 +1,1257 @@
+#!/usr/bin/env bash
+
+resolve_file() {
+  local path=$1 destination folder depth=0
+  while [ -L "$path" ]; do
+    depth=$((depth + 1))
+    [ "$depth" -le 40 ] || return 1
+    destination=$(readlink "$path") || return 1
+    case "$destination" in
+      /*) path=$destination ;;
+      *) path="${path%/*}/$destination" ;;
+    esac
+  done
+  folder=$(cd -P "${path%/*}" && pwd -P) || return 1
+  printf '%s/%s\n' "$folder" "${path##*/}"
+}
+
+# Reads host_options, exits with the requested status.
+usage() {
+  printf '%s\n' "Usage: kit {install|uninstall} [--dry-run] [--target claude|codex|antigravity|opencode|${host_options}all]" \
+    "       kit update [--head|--to vX.Y.Z] [--dry-run] [--target claude|codex|antigravity|opencode|${host_options}all]" \
+    '       kit version | kit --version' \
+    "       kit doctor [--target claude|codex|antigravity|opencode|${host_options}all]" \
+    '       kit probe [--target claude|codex|antigravity|opencode|all] [--timeout <seconds>] [--installed]' \
+    '       kit task-dir <task-id> [<project-root>]' \
+    '       kit profiles' \
+    '       kit vendor [--dry-run] [--remove] [--profile <name> ...] <path>' \
+    '       kit vendor --with-tooling --profile <name> [--profile <name> ...] [--dry-run] <path>' \
+    '       kit vendor --check <path>' \
+    '       kit review-cli --with codex|claude|antigravity|opencode --base <sha> (--head <sha> | --patch <file>)' \
+    '                      [--model <name>] [--criteria <file>] [--author <text>] [--reviewer <text>]' \
+    '                      [--out <file>] [--timeout <seconds>]' \
+    '       kit help'
+  exit "$1"
+}
+
+# Reads action, sets arguments, dry_run, update_mode and requested_release.
+parse_options() {
+  [ "$#" -gt 0 ] || usage 2
+  arguments=()
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = --dry-run ]; then
+      [ "$dry_run" = 0 ] || usage 2
+      case "$action" in
+        install | update | uninstall | vendor) dry_run=1 ;;
+        *) usage 2 ;;
+      esac
+    elif [ "$action" = vendor ] && [ "$1" = --with-tooling ]; then
+      [ "$requested_tooling" = 0 ] || usage 2
+      requested_tooling=1
+    elif [ "$action" = vendor ] && [ "$1" = --profile ]; then
+      [ "$#" -ge 2 ] || usage 2
+      if ! valid_profile "$2"; then
+        unknown_profile
+      fi
+      requested_profiles+=" $2"
+      shift
+    elif [ "$action" = update ] && [ "$1" = --head ]; then
+      [ "$update_mode" = release ] || usage 2
+      update_mode='head'
+    elif [ "$action" = update ] && [ "$1" = --to ]; then
+      [ "$update_mode" = release ] && [ "$#" -ge 2 ] || usage 2
+      if ! valid_release "$2"; then
+        printf 'update: use --to vX.Y.Z with decimal numbers and no leading zeros\n' >&2
+        usage 2
+      fi
+      update_mode=exact
+      requested_release=$2
+      shift
+    elif [ "$1" = --target ] && [ "$action" != review-cli ]; then
+      [ "$#" -ge 2 ] && [[ "$2" != -* ]] || usage 2
+      arguments+=("$1" "$2")
+      shift
+    else
+      arguments+=("$1")
+    fi
+    shift
+  done
+}
+
+# Reads action, dry_run and root, sets selection, host_selected, vendor_mode and vendor_path.
+check_command() {
+  case "$action" in
+    version | --version)
+      [ "$#" -eq 1 ] || usage 2
+      print_kit_version
+      exit $?
+      ;;
+    help | --help | -h)
+      if [ "$#" -eq 1 ]; then
+        usage 0
+      fi
+      usage 2
+      ;;
+    profiles)
+      [ "$#" -eq 1 ] || usage 2
+      list_profiles
+      exit $?
+      ;;
+    vendor)
+      vendor_mode=update
+      if [ "$#" -eq 3 ]; then
+        case "$2" in
+          --check | --remove) vendor_mode=${2#--} ;;
+          *) usage 2 ;;
+        esac
+        shift
+      fi
+      [ "$#" -eq 2 ] || usage 2
+      if [ "$requested_tooling" = 1 ]; then
+        [ "$vendor_mode" = update ] && [ -n "$requested_profiles" ] || usage 2
+      fi
+      if [ "$vendor_mode" != remove ]; then
+        check_requested_profiles
+      fi
+      [ "$vendor_mode" != check ] || { [ "$dry_run" = 0 ] && [ -z "$requested_profiles" ]; } || usage 2
+      case "$2" in
+        '' | -*) usage 2 ;;
+      esac
+      vendor_path=$2
+      ;;
+    probe | review-cli | install | update | uninstall | doctor) ;;
+    *) usage 2 ;;
+  esac
+  if [ "$action" != probe ] && [ "$action" != vendor ] && [ "$action" != review-cli ] && [ "$#" -ne 1 ]; then
+    [ "$#" -eq 3 ] && [ "$2" = --target ] || usage 2
+    case "$3" in
+      claude | codex | antigravity | opencode | all) selection=$3 ;;
+      *)
+        [[ "$3" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] && [ -d "$root/hosts/$3" ] || usage 2
+        selection=$3
+        host_selected=1
+        ;;
+    esac
+  fi
+}
+
+# An inherited ignored PIPE makes printf fail instead of delivering a signal.
+print_status() {
+  # Callers pass literal formats and separate arguments.
+  # shellcheck disable=SC2059
+  printf "$@" 2> /dev/null || exit 1
+}
+
+# Reads target, ownership, sets nothing.
+owned() {
+  [[ "$ownership" = *$'\n'"$target"$'\t'"$1"$'\t'"$2"$'\n'* ]]
+}
+
+# Keep registry keys intact but visit each backup parent only once.
+backup_folder() {
+  local path=$1 slash=/
+  while [[ "$path" = *//* ]]; do
+    path=${path//\/\//$slash}
+  done
+  backup="$state/backups/${2:-$target}$path"
+}
+
+remove_backup() {
+  local kind=$1 folder artifact backup
+  [ "$kind" != link ] || return 0
+  backup_folder "$2" "${3:-$target}"
+  folder=$backup
+  [ -d "$folder" ] || return 0
+  safe_folder "$folder" || return 1
+  if [ "$kind" = copy ]; then
+    if [ -d "$folder/installed" ]; then
+      [ ! -L "$folder/installed" ] && remove_tree "$folder/installed" || return 1
+    fi
+  else
+    for artifact in original before installed instruction absent; do
+      if [ -f "$folder/$artifact" ]; then
+        safe_file "$folder/$artifact" && remove_file "$folder/$artifact" || return 1
+      fi
+    done
+  fi
+  while [[ "$folder" = "$state/backups" || "$folder" = "$state/backups/"* ]]; do
+    empty_folder "$folder" || break
+    if [ "$dry_run" = 1 ]; then
+      plan_change remove "$folder" || return 1
+    else
+      rmdir "$folder" || return 1
+    fi
+    folder=${folder%/*}
+  done
+}
+
+# Keep the original backup owner in the registry because it determines the folder.
+block_owners() {
+  local owner entry_kind path candidate backup
+  for candidate in "${tool_order[@]}"; do
+    while IFS=$'\t' read -r owner entry_kind path; do
+      [ "$entry_kind" = block ] || continue
+      if [ "$owner" = "$candidate" ] && [ "$owner" != "$target" ] && [ -z "$shared_with" ] && [ "$path" -ef "$rules" ]; then
+        shared_with=$owner
+      elif [ "$owner" = "$candidate:kept-for:$target" ] && [ "$path" -ef "$rules" ]; then
+        kept_backups+="$owner"$'\tblock\t'"$path"$'\n'
+        backup_folder "$path" "$candidate"
+        if [ -f "$backup/absent" ]; then
+          kept_absent=1
+        fi
+      fi
+    done <<< "$ownership"
+  done
+}
+
+release_block_backups() {
+  local owner entry_kind path kept_entry
+  while IFS=$'\t' read -r owner entry_kind path; do
+    [ -n "$owner" ] || continue
+    kept_entry="$owner"$'\tblock\t'"$path"$'\n'
+    updated=${updated/"$kept_entry"/}
+    if [ -n "$shared_with" ]; then
+      updated+="${owner%%:*}:kept-for:$shared_with"$'\tblock\t'"$path"$'\n'
+    elif ! remove_backup block "$path" "${owner%%:*}"; then
+      problem "$state/backups/${owner%%:*}$path" 'cannot remove backup, check permissions and retry'
+      return 1
+    fi
+  done <<< "$kept_backups"
+  if [ -n "$shared_with" ] && { [ -f "$backup/original" ] || [ -f "$backup/absent" ]; }; then
+    updated+="$target:kept-for:$shared_with"$'\tblock\t'"$rules"$'\n'
+  fi
+}
+
+# Reads target, ownership, sets ownership, rules_issue, skill_issue.
+record() {
+  local entry="$target"$'\t'"$1"$'\t'"$2"$'\n' updated
+  if [ "$action" = install ]; then
+    if owned "$1" "$2"; then
+      return 0
+    fi
+    updated="$ownership$entry"
+  else
+    updated=${ownership/"$entry"/}
+    if [ "$1" = block ] && [ "$target" != git ]; then
+      release_block_backups || return 1
+    fi
+    if [ -z "${shared_with:-}" ] && ! remove_backup "$1" "$2"; then
+      problem "$state/backups/$target$2" 'cannot remove backup, check permissions and retry'
+      return 1
+    fi
+  fi
+  if ! write_text "$registry" "${updated#$'\n'}"; then
+    rules_issue=
+    skill_issue=
+    return 1
+  fi
+  ownership=$updated
+}
+
+# Reads backup, rules_file, original, target, sets rules_issue.
+save_original() {
+  safe_file "$backup/absent" && safe_file "$backup/original" || return 1
+  rules_issue=
+  if [ -f "$rules_file" ] && [ ! -e "$backup/original" ]; then
+    write_text "$backup/original" "$original" || return 1
+  fi
+  if [ -f "$rules_file" ]; then
+    remove_file "$backup/absent" || return 1
+  else
+    write_text "$backup/absent" '' || return 1
+  fi
+}
+
+# Reads target, rules, kind, rules_file, backup, original, ownership, sets ownership, rules_issue.
+apply_rules() {
+  local updated=$1
+  if [ "$target" = git ] && [ "$original" != "$updated" ]; then
+    notice_work_tree || return 1
+  fi
+  if [ "$action" = install ] && [ "$kind" = block ]; then
+    if ! owned "$kind" "$rules" || [ ! -e "$rules_file" ]; then
+      save_original || return 1
+    fi
+  fi
+  rules_issue=
+  if [ "$action" = uninstall ] && [ -z "$updated" ] && { [ -f "$backup/absent" ] || [ "$kept_absent" = 1 ]; }; then
+    remove_file "$rules_file" && rules_diff "$rules_file" '' || return 1
+  elif [ "$original" != "$updated" ]; then
+    write_text "$rules_file" "$updated" && rules_diff "$rules_file" "$updated" || return 1
+  fi
+  if [ "$target" = claude ] && { [ "$rules" = "$HOME/.claude/CLAUDE.md" ] || [ "$rules" -ef "$HOME/.claude/CLAUDE.md" ]; }; then
+    claude_block=$action
+  fi
+  record "$kind" "$rules" || return 1
+  [ "$dry_run" = 0 ] || return 0
+  print_status '%s: updated %s\n' "$target" "$rules"
+}
+
+# Reads target, rules, original and ownership, sets rules_issue, rules_repairable, file_text, ownership.
+block_rules() {
+  local before='' after='' block='' expected block_body=''
+  if ! split_block; then
+    rules_issue='damaged markers, repair or delete the block by hand'
+    return 1
+  fi
+  if [ "$action" = uninstall ]; then
+    apply_rules "$before$after"
+    return $?
+  fi
+  if [ "$target" = git ]; then
+    block_body='.kit/'
+  fi
+  expected_block "$block_body" || return 1
+  if [ -n "$block" ] && [ "$block" != "$expected" ] && ! owned block "$rules"; then
+    rules_issue='unrecorded rules block differs, review or delete it by hand'
+    return 1
+  fi
+  if [ "$action" = validate ]; then
+    return 0
+  fi
+  if [ "$target" = git ]; then
+    if [ "$action" = doctor ] && { [ "$block" = "$expected" ] || manual_ignore; } && ! effective_ignore; then
+      rules_issue='git check-ignore failed for .kit/tasks/probe. Check Git and move .kit/ after any !.kit/ rule'
+      return 1
+    fi
+    if { [ -z "$block" ] || ! owned block "$rules"; } && manual_ignore; then
+      notice_manual_ignore
+      return $?
+    fi
+    if [ "$action" = doctor ]; then
+      if [ "$block" != "$expected" ]; then
+        rules_issue='missing .kit/ or stale ignore block. Run kit install'
+        return 1
+      fi
+      print_status 'git: .kit/ ignored in %s\n' "$rules"
+      return
+    fi
+  fi
+  if [ "$block" = "$expected" ]; then
+    if [ "$action" = install ]; then
+      record block "$rules" || return 1
+    fi
+    print_status '%s: unchanged %s\n' "$target" "$rules"
+  elif [ "$action" = doctor ]; then
+    rules_repairable=1
+    rules_issue="missing or stale rules block. Run kit install --target $target"
+    return 1
+  elif [ -n "$block" ]; then
+    apply_rules "$before$expected$after"
+  else
+    apply_rules "$expected$original"
+  fi
+}
+
+# Reads rules, original and recorded_core, sets rules_issue.
+manual_json() {
+  local path=$core escaped verb=add
+  if [ "$action" = uninstall ]; then
+    path=$recorded_core
+    verb=remove
+  fi
+  escaped=${path//\\/\\\\}
+  local string_field='"instructions"[[:space:]]*:[[:space:]]*("([^"\\]|\\.)*")'
+  escaped=${escaped//\"/\\\"}
+  if [ "$action" != uninstall ] && [[ "$original" =~ $string_field ]]; then
+    print_status 'opencode: manual step for %s: instructions is a string, convert it to an array and append "%s"\n' "$rules" "$escaped"
+    rules_issue=
+    [ "$action" = install ]
+    return $?
+  fi
+  print_status 'opencode: manual step for %s: %s "%s" in the instructions array\n' "$rules" "$verb" "$escaped"
+  rules_issue=
+  [ "$action" = install ]
+}
+
+# Reads document and original, sets rendered.
+render_json() {
+  rendered=$(jq "$@" <<< "$document" 2> /dev/null) || return 1
+  if [[ "$original" = *$'\n' || -z "$original" ]]; then
+    rendered+=$'\n'
+  fi
+  if [[ "$original" = *$'\r\n'* ]]; then
+    rendered=${rendered//$'\n'/$'\r\n'}
+  fi
+}
+
+# Reads backup, original, rules_file and recorded_index, sets rules_issue.
+save_json() {
+  local rendered
+  if [ "$recorded_index" = -1 ]; then
+    save_original && write_text "$backup/before" "$original" || return 1
+  elif ! cmp -s "$rules_file" "$backup/installed"; then
+    # Preserve later edits without restoring the old kit path on uninstall.
+    # jq expands its own arguments in this filter.
+    # shellcheck disable=SC2016
+    render_json --argjson slot "$recorded_index" 'del(.instructions[$slot])' || return 1
+    remove_file "$backup/absent" && write_text "$backup/before" "$rendered" || return 1
+  fi
+  write_text "$backup/installed" "$1"
+}
+
+# Reads HOME and the OpenCode flags, sets nothing.
+opencode_reads_claude() {
+  local claude_file="$HOME/.claude/CLAUDE.md" disable_flag file_text original before='' block='' after=''
+  [ ! -e "$1/AGENTS.md" ] || return 1
+  for disable_flag in "${OPENCODE_DISABLE_CLAUDE_CODE:-}" "${OPENCODE_DISABLE_CLAUDE_CODE_PROMPT:-}"; do
+    case "$disable_flag" in
+      1 | [Tt][Rr][Uu][Ee]) return 1 ;;
+    esac
+  done
+  if [ -n "$claude_block" ]; then
+    [ "$claude_block" = install ]
+    return $?
+  fi
+  [ -f "$claude_file" ] && read_text "$claude_file" || return 1
+  original=$file_text
+  split_block && [ -n "$block" ] || return 1
+  if [ "$action" = doctor ] || [ "$action" = install ]; then
+    local expected
+    expected_block && [ "$block" = "$expected" ] || inherited_stale=1
+  fi
+  return 0
+}
+
+# Reads recorded_index, rules, document, original and backup, sets ownership.
+remove_json_entry() {
+  local action=uninstall rendered
+  if [ "$recorded_index" = -1 ]; then
+    record json "$rules"
+    return $?
+  fi
+  if [ -f "$backup/installed" ]; then
+    read_text "$backup/installed" || return 1
+  fi
+  if [ -f "$backup/installed" ] && [ "$original" = "$file_text" ]; then
+    if [ -f "$backup/absent" ]; then
+      apply_rules ''
+    else
+      safe_file "$backup/before" && read_text "$backup/before" && apply_rules "$file_text"
+    fi
+    return $?
+  fi
+  # jq expands its own arguments in this filter.
+  # shellcheck disable=SC2016
+  render_json --argjson slot "$recorded_index" 'del(.instructions[$slot])' || return 1
+  apply_rules "$rendered"
+}
+
+# Reads document, core and recorded_core, sets entries.
+json_entries() {
+  type -P jq > /dev/null && entries=$(jq -sr --arg path "$core" --arg recorded "$recorded_core" '
+    if length == 1 and (.[0] | type) == "object" and
+      (.[0] | (has("instructions") | not) or (.instructions | type == "array"))
+    then
+      (.[0].instructions // []) | [
+        (index($recorded) | select($recorded != "")) // -1,
+        index($path) != null,
+        any(.[] | strings; . != $path and endswith("/rules/core.md"))
+      ] | @tsv
+    else
+      error("invalid config")
+    end' <<< "$document" 2> /dev/null)
+}
+
+# Reads through_claude, recorded_core and action, sets rules_issue and rules_repairable.
+unreadable_json() {
+  if [ "$through_claude" = 1 ]; then
+    if [ -n "$recorded_core" ]; then
+      rules_issue="cannot check the recorded entry. Install jq, check the JSON and run kit install --target opencode"
+      return 1
+    fi
+    print_status 'opencode: rules through Claude. Check %s for duplicate instructions by hand (requires jq and plain JSON)\n' "$rules"
+    return 0
+  fi
+  manual_json
+  local manual_status=$?
+  if [ "$action" = doctor ]; then
+    rules_repairable=1
+    rules_issue='cannot verify instructions. Install jq, check the JSON and run kit install --target opencode'
+  fi
+  return "$manual_status"
+}
+
+# Reads action, present, recorded_index and recorded_core, sets rules_issue, rules_repairable and ownership.
+use_claude_rules() {
+  if [ "$action" = doctor ]; then
+    if [ "$present" = true ] || [ "$recorded_index" != -1 ]; then
+      rules_repairable=1
+      rules_issue="duplicate rules through Claude and instructions. Run kit install --target opencode"
+      if [ "$recorded_index" = -1 ]; then
+        rules_issue="duplicate rules through Claude and instructions. Remove $core from instructions by hand"
+      fi
+      return 1
+    fi
+    print_status 'opencode: rules through Claude (%s)\n' "$HOME/.claude/CLAUDE.md"
+  elif [ -n "$recorded_core" ]; then
+    remove_json_entry || return 1
+  fi
+  return 0
+}
+
+# Reads document, instruction, recorded_index and present, sets ownership, rules_issue and rules_repairable.
+sync_json_entry() {
+  local rendered
+  if [ "$recorded_index" != -1 ] && [ "$recorded_core" != "$core" ]; then
+    if [ "$action" = doctor ]; then
+      rules_repairable=1
+      rules_issue="stale instructions entry $recorded_core. Run kit install --target $target"
+      return 1
+    fi
+    # jq expands its own arguments in this filter.
+    # shellcheck disable=SC2016
+    render_json --argjson slot "$recorded_index" --arg path "$core" '.instructions[$slot] = $path' || return 1
+  elif [ "$present" = true ]; then
+    if [ "$action" = install ] && [ "$recorded_core" != "$core" ]; then
+      write_text "$instruction" "$core" || return 1
+      record json "$rules" || return 1
+    fi
+    if [ "$action" = doctor ]; then
+      print_status 'opencode: rules through instructions (%s)\n' "$rules"
+    else
+      print_status 'opencode: unchanged %s\n' "$rules"
+    fi
+    return 0
+  elif [ "$action" = doctor ]; then
+    rules_repairable=1
+    rules_issue="missing instructions entry. Run kit install --target $target"
+    return 1
+  else
+    # jq expands its own arguments in this filter.
+    # shellcheck disable=SC2016
+    render_json --arg path "$core" '.instructions += [$path]' || return 1
+  fi
+  if [ "$action" = install ]; then
+    save_json "$rendered" || return 1
+  fi
+  apply_rules "$rendered" || return 1
+  if [ "$action" = install ]; then
+    write_text "$instruction" "$core" || return 1
+  fi
+}
+
+# Reads target, rules, rules_file, backup, original, sets recorded_core, rules_issue, rules_repairable, file_text, ownership.
+json_rules() {
+  local document=$original entries recorded_index present similar
+  local instruction="$backup/instruction" through_claude=0 inherited_stale=0
+  if [ "$action" != uninstall ] && opencode_reads_claude "${rules%/*}"; then
+    if [ "$inherited_stale" = 1 ]; then
+      local notice='stale inherited rules. Run kit install --target claude'
+      if [ "$action" = doctor ]; then
+        rules_repairable=1
+        rules_issue=$notice
+        return 1
+      fi
+      inherited_notice="$target: $rules: $notice"
+    fi
+    through_claude=1
+  fi
+  safe_file "$instruction" && safe_file "$backup/installed" || return 1
+  if owned json "$rules" && [ -f "$instruction" ]; then
+    read_text "$instruction" && [[ "$file_text" = /*/rules/core.md ]] || return 1
+    recorded_core=$file_text
+  elif [ "$action" = uninstall ]; then
+    print_status 'opencode: leaving unrecorded instructions in %s unchanged\n' "$rules"
+    return 1
+  fi
+  if [ ! -e "$rules_file" ]; then
+    document='{}'
+  fi
+  if [ "$through_claude" = 1 ] && [ ! -e "$rules_file" ]; then
+    entries=$'-1\tfalse\tfalse'
+  elif ! json_entries; then
+    unreadable_json
+    return $?
+  fi
+  IFS=$'\t' read -r recorded_index present similar <<< "$entries" || return 1
+  if [ -z "$recorded_core" ] && [ "$similar" = true ]; then
+    print_status 'opencode: leaving unrecorded rules/core.md paths in %s unchanged\n' "$rules"
+  fi
+  if [ "$action" = uninstall ]; then
+    remove_json_entry
+  elif [ "$through_claude" = 1 ]; then
+    use_claude_rules
+  else
+    sync_json_entry
+  fi
+}
+
+# Reads target, ownership, sets rules_issue, rules_repairable, ownership.
+manage_rules() {
+  local rules=$1 kind=$2 rules_file=$1 original='' file_text destination_parent
+  local backup shared_with='' kept_backups='' kept_absent=0 verb=keeping backup_notice=''
+  backup_folder "$rules"
+  if [ "$action" = uninstall ] && ! owned "$kind" "$rules"; then
+    return 0
+  fi
+  if [ "$action" = doctor ] && [ "$target" != git ] && [ "$kind" != json ] &&
+    owned "$kind" "$rules" && [ ! -e "$rules" ] && [ ! -L "$rules" ]; then
+    return 0
+  fi
+  if ! safe_folder "$backup"; then
+    rules_issue="$folder_issue, check the backup path"
+    return 1
+  fi
+  check_destination || return 1
+  if [ "$action" = uninstall ] && [ "$kind" = block ] && [ "$target" != git ]; then
+    block_owners
+    if [ -n "$shared_with" ]; then
+      record block "$rules" || return 1
+      if [ "$dry_run" = 1 ]; then
+        verb='would keep'
+      fi
+      if [ -f "$backup/original" ] || [ -f "$backup/absent" ] || [ -n "$kept_backups" ]; then
+        backup_notice=' and its backup'
+      fi
+      print_status '%s: %s rules block for %s in %s%s\n' "$target" "$verb" "$shared_with" "$rules_file" "$backup_notice"
+      return 0
+    fi
+  fi
+  if [ -f "$rules_file" ]; then
+    read_rules_file "$rules_file" || return 1
+  elif [ "$action" = uninstall ]; then
+    record "$kind" "$rules"
+    return $?
+  fi
+  if [ "$kind" = json ]; then
+    json_rules
+  else
+    block_rules
+  fi
+}
+
+# Reads skills, skill, source_skill, sets nothing.
+create_link() {
+  make_folder "$skills" || return 1
+  if [ "$dry_run" = 1 ]; then
+    writable_parent "$skill" && plan_change 'create link' "$skill" " -> $source_skill"
+    return $?
+  fi
+  [ ! -e "$skill" ] && [ ! -L "$skill" ] || return 1
+  ln -sn "$source_skill" "$skill" || return 1
+  [ -L "$skill" ] && [ "$(readlink "$skill")" = "$source_skill" ]
+}
+
+# Reads target, skills, skill, source_skill, relative_skill and ownership, sets skill_issue, ownership.
+manage_link() {
+  local destination old_root
+  skill_issue='foreign file, folder or link, move it away'
+  if [ "$action" = doctor ]; then
+    skill_issue+=" and run kit install --target $target"
+  fi
+  if [ -L "$skill" ]; then
+    destination=$(readlink "$skill") || return 1
+    if [ "$destination" != "$source_skill" ]; then
+      owned link "$skill" && [[ "$destination" = /*/"$relative_skill" ]] || return 1
+      old_root=${destination%/"$relative_skill"}
+      if [ -e "$destination" ] && { [ ! -f "$old_root/bin/kit" ] || [ ! -f "$old_root/rules/core.md" ]; }; then
+        return 1
+      fi
+      skill_issue="points to another kit location. Run kit install --target $target"
+      [ "$action" = install ] || return 1
+      remove_file "$skill" || return 1
+    elif [ "$action" = uninstall ]; then
+      remove_file "$skill" || return 1
+    else
+      if [ "$action" = install ]; then
+        record link "$skill" || return 1
+      fi
+      print_status '%s: unchanged %s\n' "$target" "$skill"
+      return 0
+    fi
+  elif [ -e "$skill" ]; then
+    return 1
+  elif [ "$action" = doctor ]; then
+    skill_issue="missing link. Run kit install --target $target"
+    return 1
+  fi
+  if [ "$action" = install ]; then
+    skill_issue='cannot create link, check the path and permissions'
+    create_link || return 1
+  fi
+  record link "$skill" || return 1
+  [ "$dry_run" = 0 ] || return 0
+  print_status '%s: %sed link %s\n' "$target" "$action" "$skill"
+}
+
+remove_tree() {
+  if [ "$dry_run" = 1 ]; then
+    preview_tree '' "$1"
+  else
+    rm -rf "$1"
+  fi
+}
+
+# Reads skill_files and relative_skill, writes only selected regular files.
+stage_skill() {
+  local source=$1 destination=$2 filename relative
+  mkdir "$destination" || return 1
+  while IFS= read -r filename; do
+    [[ "$filename" = "$relative_skill/"* ]] || continue
+    relative=${filename#"$relative_skill/"}
+    if [[ "$relative" = */* ]]; then
+      mkdir -p "$destination/${relative%/*}" || return 1
+    fi
+    [ -f "$source/$relative" ] && [ ! -L "$source/$relative" ] &&
+      cp "$source/$relative" "$destination/$relative" || return 1
+  done <<< "$skill_files"
+}
+
+# Reads target for folder diagnostics.
+replace_tree() {
+  local source=$1 path=$2 staging
+  make_folder "${path%/*}" || return 1
+  if [ "$dry_run" = 1 ]; then
+    preview_tree "${3:-$source}" "$path"
+    return $?
+  fi
+  staging=$(mktemp -d "${path%/*}/.kit.XXXXXXXX") || return 1
+  if ! stage_skill "$source" "$staging/new"; then
+    rm -rf "$staging" || return 1
+    return 1
+  fi
+  if [ -e "$path" ]; then
+    mv "$path" "$staging/old" || return 1
+  fi
+  if ! mv "$staging/new" "$path"; then
+    if [ -d "$staging/old" ]; then
+      mv "$staging/old" "$path" || return 1
+    fi
+    return 1
+  fi
+  rm -rf "$staging" || return 1
+}
+
+# Reads target, skill, source_skill, ownership, sets skill_issue, ownership.
+manage_copy() {
+  local snapshot copy_changed=0 backup
+  backup_folder "$skill"
+  snapshot="$backup/installed"
+  skill_issue="unsafe backup folder, check for links at $snapshot"
+  if ! safe_folder "${snapshot%/*}"; then
+    skill_issue="unsafe folder, $folder_issue"
+    return 1
+  fi
+  [ ! -L "$snapshot" ] || return 1
+  skill_issue='foreign file, folder or link, move it away'
+  [ ! -L "$skill" ] || return 1
+  if [ -e "$skill" ]; then
+    if ! owned copy "$skill"; then
+      plain_tree "$skill" && walk_tree "$source_skill" "$skill" compare && [ "$copy_changed" = 0 ] || return 1
+      if [ "$action" = install ]; then
+        replace_tree "$source_skill" "$snapshot" && record copy "$skill" || return 1
+      fi
+      print_status '%s: unchanged %s\n' "$target" "$skill"
+      return 0
+    fi
+    skill_issue='modified Antigravity copy, delete it or keep it'
+    plain_tree "$skill" && plain_tree "$snapshot" || return 1
+    diff -r "$snapshot" "$skill" > /dev/null || return 1
+    if [ "$action" = uninstall ]; then
+      remove_tree "$skill" || return 1
+    else
+      walk_tree "$source_skill" "$skill" compare || return 1
+      if [ "$copy_changed" = 0 ]; then
+        print_status '%s: unchanged %s\n' "$target" "$skill"
+        return 0
+      fi
+    fi
+  fi
+  if [ "$action" = doctor ]; then
+    skill_issue="missing or stale copy. Run kit install --target $target"
+    return 1
+  elif [ "$action" = install ]; then
+    skill_issue='cannot copy skill, check the path and permissions'
+    replace_tree "$source_skill" "$snapshot" &&
+      replace_tree "$snapshot" "$skill" "$source_skill" || return 1
+  fi
+  record copy "$skill" || return 1
+  [ "$dry_run" = 0 ] || return 0
+  print_status '%s: %sed copy %s\n' "$target" "$action" "$skill"
+}
+
+# Reads skills, source_folder, skill_kind, recorded_core and ownership, sets skill_issue, ownership.
+manage_skill() {
+  local skill=$1 relative_skill="$source_folder/${1##*/}"
+  local source_skill="$root/$relative_skill"
+  if [ "$skill_kind" = link ]; then
+    source_skill="$kit_root/$relative_skill"
+  fi
+  if [ "$action" = uninstall ] && [ -n "$recorded_core" ]; then
+    source_skill="${recorded_core%/rules/core.md}/$relative_skill"
+  fi
+  if [ "$skill_kind" = link ]; then
+    manage_link
+  else
+    if [ "$action" != uninstall ]; then
+      skill_issue='restore the skill and remove links or special files'
+      plain_tree "$source_skill" || return 1
+      skill_candidate "$source_skill" || return 0
+    fi
+    manage_copy
+  fi
+}
+
+# Reads target, skills, skill_kind, source_folder, host_skill, rules_path and ownership, sets skill_issue, ownership.
+check_owned() {
+  local owner entry_kind path failed=0
+  while IFS=$'\t' read -r owner entry_kind path; do
+    [ "$owner" = "$target" ] || continue
+    if [ -n "$host_skill" ] && [ "${path##*/}" != "$host_skill" ]; then
+      continue
+    fi
+    if [ "$action" = doctor ]; then
+      if [ "${1:-}" != skipped ] && [ "$entry_kind" = json ] && [ "$path" = "$rules_path" ]; then
+        continue
+      fi
+      if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+        if [ "$path" = "$rules_path" ] || { [ "${path%/*}" = "$skills" ] && [ -d "$root/$source_folder/${path##*/}" ]; }; then
+          problem "$path" "missing owned entry. Run kit install --target $target"
+        else
+          problem "$path" 'missing owned entry, check the recorded path'
+        fi
+        failed=1
+      fi
+    elif [ "$entry_kind" = "$skill_kind" ] && [[ "${path##*/}" =~ ^kit-[a-z0-9-]+$ ]]; then
+      if ! safe_folder "${path%/*}"; then
+        problem "$path" "unsafe skills folder, $folder_issue"
+        failed=1
+      elif ! manage_skill "$path"; then
+        [ -z "$skill_issue" ] || problem "$path" "$skill_issue"
+        failed=1
+      fi
+    fi
+  done <<< "$ownership"
+  return "$failed"
+}
+
+# Reads target, skills, host_skill and rules_path, sets nothing.
+host_notices() {
+  local path destination first_line
+  for path in "$skills"/kit-*; do
+    [ "$path" != "$skills/$host_skill" ] || continue
+    if [ -L "$path" ]; then
+      destination=$(readlink "$path") || destination='unreadable link'
+      path+=" -> $destination"
+    elif [ ! -e "$path" ]; then
+      continue
+    fi
+    print_status '%s: %s: left from an older setup: remove it so the skill is not loaded twice\n' "$target" "$path"
+  done
+  if [ -f "$rules_path" ] && IFS= read -r first_line < "$core" &&
+    grep -Fxq -e "$first_line" -e "$first_line"$'\r' "$rules_path"; then
+    print_status "%s: %s: the kit's rules are also installed for each tool: remove them from this file to avoid loading them twice\n" \
+      "$target" "$rules_path"
+  fi
+}
+
+# Reads category, rules_path, rules_kind and config, sets failed and ownership.
+manage_target_rules() {
+  if [ "$category" = host ]; then
+    if [ "$action" = doctor ]; then
+      host_notices
+    fi
+  elif ! manage_rules "$rules_path" "$rules_kind"; then
+    if [ -n "$rules_issue" ]; then
+      problem "$rules_path" "$rules_issue"
+    fi
+    if [ "$action" != doctor ] || { [ -n "$rules_issue" ] && [ "$rules_repairable" = 0 ]; }; then
+      return 1
+    fi
+    failed=1
+  fi
+}
+
+# Reads action, skills, skill_kind and source_paths, sets failed and ownership.
+manage_target_skills() {
+  local skill_files=''
+  if [ "$skill_kind" = copy ] && [ "$action" != uninstall ]; then
+    collect_skill_files "$source_folder" || return 1
+  fi
+  if [ "$action" != install ]; then
+    check_owned || failed=1
+  fi
+  if [ "$action" != uninstall ]; then
+    local source_path skill_path
+    for source_path in "${source_paths[@]}"; do
+      skill_path="$skills/${source_path##*/}"
+      # check_owned already reported missing recorded skills.
+      if [ "$action" = doctor ] && owned "$skill_kind" "$skill_path" && [ ! -e "$skill_path" ] && [ ! -L "$skill_path" ]; then
+        continue
+      fi
+      if ! manage_skill "$skill_path"; then
+        [ -z "$skill_issue" ] || problem "$skill_path" "$skill_issue"
+        failed=1
+      fi
+    done
+  fi
+}
+
+# Reads target, executable and ownership, sets ownership.
+manage_target() {
+  local config=$1 rules_path=$2 skills=$3 skill_kind=$4 rules_kind=$5
+  local failed=0 skill_issue rules_repairable=0 rules_issue='check the file path and permissions'
+  local cli_path recorded_core='' source_folder=skills host_skill='' category=tool
+  local -a source_paths
+  if [ "$rules_kind" = none ]; then
+    category=host
+    source_folder="hosts/$target"
+    host_skill="kit-host-$target"
+    source_paths=("$root/$source_folder/$host_skill")
+  else
+    source_paths=("$root"/skills/kit-*)
+  fi
+  if cli_path=$(type -P "$executable"); then
+    if [ -d "$config" ]; then
+      print_status '%s: CLI %s, config folder %s\n' "$target" "$cli_path" "$config"
+    else
+      print_status '%s: CLI %s\n' "$target" "$cli_path"
+    fi
+    if [ "$action" = doctor ] && [ "$category" = tool ]; then
+      doctor_tool || failed=1
+    fi
+  elif [ -d "$config" ]; then
+    print_status '%s: config folder %s, CLI not found on PATH\n' "$target" "$config"
+  elif [ "$action" != uninstall ]; then
+    print_status '%s: skipped, %s and folder missing: %s\n' "$target" "$category" "$config"
+    if [ "$action" = doctor ] && [ "$category" = tool ]; then
+      check_owned skipped || return 1
+    fi
+    [ "$selection" = all ] || [ -z "$selection" ]
+    return $?
+  fi
+  if [ "$action" = uninstall ]; then
+    local owner entry_kind path
+    while IFS=$'\t' read -r owner entry_kind path; do
+      [ "$owner" = "$target" ] && [ "$entry_kind" = "$rules_kind" ] || continue
+      case "$target:${path##*/}" in
+        claude:CLAUDE.md | codex:AGENTS.md | codex:AGENTS.override.md | antigravity:GEMINI.md | opencode:opencode.json) ;;
+        *) continue ;;
+      esac
+      recorded_core=
+      rules_path=$path
+      manage_target_rules || return 1
+    done <<< "$ownership"
+    check_owned
+    return $?
+  fi
+  if ! safe_folder "$skills"; then
+    problem "$skills" "unsafe skills folder, $folder_issue"
+    return 1
+  fi
+  manage_target_rules || return 1
+  manage_target_skills || return 1
+  return "$failed"
+}
+
+# Reads action, selection and ownership, sets ownership.
+target_claude() {
+  local config=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+  local opencode_config="${XDG_CONFIG_HOME:-$HOME/.config}/opencode" needs_entry=0
+  if [ "$action" = uninstall ] && [ "$selection" = claude ] &&
+    [[ "$ownership" = *$'\nopencode\tlink\t'"$opencode_config/skills/"* ]] &&
+    [ "$config/CLAUDE.md" -ef "$HOME/.claude/CLAUDE.md" ] &&
+    opencode_reads_claude "$opencode_config"; then
+    needs_entry=1
+  fi
+  manage_target "$config" "$config/CLAUDE.md" "$config/skills" link block || return 1
+  if [ "$needs_entry" = 1 ] && ! opencode_reads_claude "$opencode_config" &&
+    ! jq -e --arg rule "$core" '.instructions | index($rule) != null' "$opencode_config/opencode.json" > /dev/null 2>&1; then
+    print_status 'opencode: to keep the rules, run kit install --target opencode\n'
+  fi
+}
+
+target_codex() {
+  local config=${CODEX_HOME:-$HOME/.codex} filename=AGENTS.md
+  if [ -s "$config/AGENTS.override.md" ]; then
+    filename=AGENTS.override.md
+  fi
+  manage_target "$config" "$config/$filename" "$HOME/.agents/skills" link block
+}
+
+target_antigravity() {
+  local config="$HOME/.gemini"
+  manage_target "$config" "$config/GEMINI.md" "$config/config/skills" copy block
+}
+
+target_opencode() {
+  local config="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
+  manage_target "$config" "$config/opencode.json" "$config/skills" link json
+}
+
+selected_target() {
+  if [ -z "$selection" ]; then
+    [[ "$ownership" = *$'\n'"$target"$'\t'* ]]
+  else
+    [ "$selection" = all ] || [ "$selection" = "$target" ]
+  fi
+}
+
+# Check all selected copy sources before another target can write.
+check_copy_sources() {
+  local target=antigravity executable host_folder config skills_dir skill_files
+  local copying=0
+  if selected_target; then
+    tool_facts "$target" || return 1
+    if [ -d "$HOME/.gemini" ] || type -P "$executable" > /dev/null; then
+      collect_skill_files skills || return 1
+      copying=1
+    fi
+  fi
+  if [ "$copying" = 0 ] && [[ "$ownership" != *$'\nantigravity\tcopy\t'* ]]; then
+    return 0
+  fi
+  for host_folder in "$root"/hosts/*; do
+    [ -d "$host_folder" ] || continue
+    target=${host_folder##*/}
+    selected_target || continue
+    executable='' config='' skills_dir=''
+    read_host_config && [ -z "$config" ] || continue
+    if [ "$selection" != all ] || type -P "$executable" > /dev/null; then
+      collect_skill_files "hosts/$target/kit-host-$target" || return 1
+    fi
+  done
+}
+
+# Reads action, root and selection, sets ownership and ignore_path.
+manage_targets() {
+  local target host_folder failures=0 selected=0 ignore_path='' inherited_notice=''
+  local -a tool_order=(claude codex antigravity opencode)
+  . "$kit_root/lib/ignore.sh" || exit 1
+  . "$kit_root/lib/hosts.sh" || exit 1
+  if [ "$action" = install ] && [ -e "$root/.git" ]; then
+    check_copy_sources || return 1
+  fi
+  # OpenCode checks the current Claude block, then hosts use the updated tool registry.
+  for target in "${tool_order[@]}"; do
+    if selected_target; then
+      selected=1
+      tool_facts "$target" || exit 1
+      case "$target" in
+        claude) target_claude ;;
+        codex) target_codex ;;
+        antigravity) target_antigravity ;;
+        opencode) target_opencode ;;
+      esac || failures=1
+    fi
+  done
+  for host_folder in "$root"/hosts/*; do
+    [ -d "$host_folder" ] || continue
+    target=${host_folder##*/}
+    if selected_target; then
+      selected=1
+      manage_host || failures=1
+    fi
+  done
+  if [ -z "$selection" ] && [ "$selected" = 0 ]; then
+    print_status 'No target is installed. Run kit install --target codex to install one.\n'
+    return 0
+  fi
+  sync_ignore || failures=1
+  if [ -n "$inherited_notice" ]; then
+    print_status '%s\n' "$inherited_notice"
+  fi
+  if [ "$action" = uninstall ]; then
+    local owner entry_kind path
+    while IFS=$'\t' read -r owner entry_kind path; do
+      [ -n "$owner" ] || continue
+      [ "$selection" = all ] || [ "$selection" = "$owner" ] || continue
+      if [ "$owner" = git ] && [ "$entry_kind" = block ] && [ "$failures" != 0 ]; then
+        continue
+      fi
+      target=$owner
+      problem "$path" "recorded $entry_kind remains, check $registry and retry"
+      failures=1
+    done <<< "$ownership"
+  fi
+  return "$failures"
+}
+
+# Reads action, selection and host_selected, sets the lock state for EXIT.
+run_with_state() {
+  local registry probe_file ownership file_text folder_issue
+  [ -d "${HOME:?}" ] || exit 1
+  state="${XDG_STATE_HOME:-$HOME/.local/state}/engineering-kit"
+  registry="$state/owned.tsv"
+  if [ "$action" = probe ] || { [ "$action" = doctor ] && [ "$host_selected" = 0 ]; }; then
+    . "$kit_root/lib/probe.sh" || exit 1
+    probe_file="$state/probe.tsv"
+    if [ "$action" = probe ]; then
+      shift
+      probe_options "$@"
+    fi
+  fi
+
+  if ! safe_folder "$state"; then
+    printf 'Unsafe state path: %s\n' "$folder_issue" >&2
+    exit 1
+  fi
+  . "$kit_root/lib/lock.sh" || exit 1
+  lock="$state/lock"
+  pending_file=
+  existing_parent=$state
+  acquire_lock || {
+    preview_lock_failed=1
+    exit 1
+  }
+  if ! safe_file "$registry"; then
+    printf 'Unsafe state path: expected a regular file at %s\n' "$registry" >&2
+    exit 1
+  fi
+  ownership=$'\n'
+  if [ -f "$registry" ]; then
+    read_text "$registry" || exit 1
+    ownership+="$file_text"
+  fi
+
+  if [ "$action" = uninstall ] && [ "$host_selected" = 0 ] && { [ "$ownership" = $'\n' ] ||
+    { [ "$selection" != all ] && [[ "$ownership" != *$'\n'"$selection"$'\t'* && "$ownership" != *$'\ngit\tblock\t'* ]]; }; }; then
+    print_status '%s: nothing recorded\n' "$selection"
+    exit 0
+  fi
+
+  if [ "$action" = probe ] || { [ "$action" = doctor ] && [ "$host_selected" = 0 ]; }; then
+    read_probes || exit 1
+  fi
+  if [ "$action" = probe ]; then
+    probe_cli
+    exit $?
+  fi
+  manage_targets
+}
+
+# Resolves the entry point and sets script, root, kit_root and host_options.
+locate_kit() {
+  local host_conf host_folder
+  script=$0
+  case "$script" in
+    /*) ;;
+    *) script="$PWD/$script" ;;
+  esac
+  script=$(resolve_file "$script") || exit 1
+  root=${script%/*/*}
+  kit_root=$root
+  for host_conf in "$root"/hosts/*/host.conf; do
+    [ -f "$host_conf" ] || continue
+    host_folder=${host_conf%/*}
+    host_options+="${host_folder##*/}|"
+  done
+}
+
+task_directory() (
+  local task_id=$1 project_root project_name path_hash task_folder folder_issue
+  [[ "$task_id" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]] || usage 2
+  if [[ "${HOME:-}" != /* || "$HOME" = / ]]; then
+    printf 'task-dir: set HOME to your absolute home directory\n' >&2
+    return 1
+  fi
+  if [ "$#" = 2 ]; then
+    project_root=$2
+  else
+    unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR
+    project_root=$(git rev-parse --show-toplevel) || return 1
+  fi
+  cd -P -- "$project_root" || return 1
+  project_root=$PWD
+  case "$project_root" in
+    / | *$'\n'* | *$'\t'*)
+      printf 'task-dir: choose a project below / without tabs or newlines in its path\n' >&2
+      return 1
+      ;;
+  esac
+  project_name=${project_root##*/}
+  path_hash=$(printf '%s' "$project_root" | digest) || return 1
+  [[ "$path_hash" =~ ^[0-9a-f]{64}$ ]] || return 1
+  task_folder="$HOME/.kit/projects/$project_name-${path_hash:0:16}/tasks/$task_id"
+  if ! safe_folder "$task_folder" "$HOME"; then
+    printf 'task-dir: unsafe task path, check for links and files: %s\n' "$folder_issue" >&2
+    return 1
+  fi
+  mkdir -p "$task_folder" && printf '%s\n' "$task_folder"
+)
+
+main() {
+  local caller_mask script root kit_root host_options=''
+  local dry_run=0 update_mode=release requested_release='' selection=all host_selected=0
+  local vendor_mode vendor_path requested_tooling=0 core requested_profiles='' available_profiles=''
+  local -a arguments
+  set -uo pipefail
+  unset CDPATH
+  if [ "${1:-}" != review-cli ]; then
+    export LC_ALL=C
+  fi
+  caller_mask=$(umask) || exit 1
+  umask 077
+
+  locate_kit || exit 1
+
+  # Bash 3.2 unwinds locals before EXIT reads action and the lock state.
+  action=${1:-}
+  case "$action" in
+    version | --version | doctor | update)
+      . "$kit_root/lib/version.sh" || exit 1
+      ;;
+  esac
+  case "$action" in
+    install | uninstall | update | doctor | version | probe | vendor | profiles | task-dir | review-cli | help)
+      if [ "${2:-}" = --help ] || [ "${2:-}" = -h ]; then
+        usage 0
+      fi
+      ;;
+  esac
+  . "$kit_root/lib/profile-files.sh" || exit 1
+  if [ "$action" = vendor ] || [ "$action" = profiles ]; then
+    . "$kit_root/lib/profiles.sh" || exit 1
+    available_profiles=$(list_profiles) || exit 1
+    available_profiles=${available_profiles//$'\n'/ }
+  fi
+  if [ "$action" = task-dir ]; then
+    [ "$#" = 2 ] || [ "$#" = 3 ] || usage 2
+    . "$kit_root/lib/common.sh" || exit 1
+    shift
+    task_directory "$@"
+    exit $?
+  fi
+  parse_options "$@" || exit 1
+  set -- "${arguments[@]}"
+  check_command "$@" || exit 1
+  # An update previews here or execs the new installer with the same PID.
+  if [ "$#" = 1 ] && { [ "$action" = update ] || { [ "$action" = install ] && [ "${KIT_UPDATE_PID:-}" = "$$" ]; }; }; then
+    selection=
+  fi
+
+  if [ "$action" = doctor ]; then
+    print_kit_version || exit 1
+  fi
+  . "$kit_root/lib/preview.sh" || exit 1
+  if [ "$dry_run" = 1 ]; then
+    start_preview || exit 1
+  fi
+  if [ "$action" = update ]; then
+    . "$kit_root/lib/update.sh" || exit 1
+    shift
+    update_kit "$@" || exit 1
+    action=install
+  fi
+  core="$kit_root/rules/core.md"
+  . "$kit_root/lib/common.sh" || exit 1
+  . "$kit_root/lib/tools.sh" || exit 1
+  if [ "$action" = review-cli ]; then
+    . "$kit_root/lib/review.sh" || exit 1
+    shift
+    review_cli "$@"
+    exit $?
+  fi
+  if [ "$action" = vendor ]; then
+    . "$kit_root/lib/vendor.sh" || exit 1
+    umask "$caller_mask" || exit 1
+    vendor "$vendor_path"
+    exit $?
+  fi
+  run_with_state "$@"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

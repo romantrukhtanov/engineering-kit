@@ -1,0 +1,72 @@
+name: Check
+
+# Every pushed branch is checked, so a branch is tested before its pull request exists.
+on:
+  push:
+  # Pull requests from forks get the same checks with a read-only token.
+  pull_request:
+  # Run everything by hand, the macOS tests included.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request replaces the run in progress; every push to main keeps its own run.
+concurrency:
+  group: check-${{ github.event.pull_request.number || (github.ref == 'refs/heads/main' && github.sha) || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  check:
+    # A branch of this repository is already checked on push; only forks need the pull request run.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: |
+          bash --version | head -1
+          mkdir --version | head -1
+          ln --version | head -1
+      - run: ./scripts/check.sh
+      - name: Install ShellCheck 0.12.0 and shfmt 3.15.0 and lint
+        shell: bash
+        run: |
+          tools=$(mktemp -d)
+          (
+            cd "$tools"
+            curl -fsSL --retry 3 -o shellcheck.tar.xz https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz
+            curl -fsSL --retry 3 -o shfmt https://github.com/mvdan/sh/releases/download/v3.15.0/shfmt_v3.15.0_linux_amd64
+            echo '28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754  shellcheck.tar.xz' | sha256sum -c -
+            echo 'f2492d84c0608cccadabf7b1f94f0b669352f17c5d19ecac5f1418b6835f5e41  shfmt' | sha256sum -c -
+            tar -xJf shellcheck.tar.xz --strip-components=1 shellcheck-v0.12.0/shellcheck
+            chmod +x shfmt
+          )
+          PATH="$tools:$PATH" ./scripts/lint.sh
+      - run: ./scripts/test.sh
+
+  presets:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: tests/presets/package.json
+      - run: tests/presets/run.sh
+
+  # macOS ships bash 3.2 and BSD tools; signal and timer bugs have shown up only there.
+  # Runs on main, by hand and for forks: the author's own branches are tested on macOS before a push.
+  # An Intel runner: the arm64 ones are often unavailable for half an hour.
+  test-macos:
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: /bin/bash --version | head -1
+      - run: /bin/bash ./scripts/test.sh
