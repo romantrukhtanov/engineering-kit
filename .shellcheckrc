@@ -1,0 +1,4 @@
+source-path=.
+source-path=SCRIPTDIR
+# Standalone libraries lack caller scopes. scripts/lint.sh checks both codes through entry points.
+disable=SC2154,SC2034

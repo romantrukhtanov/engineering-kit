@@ -1,0 +1,4 @@
+{
+  "extends": ["../../.oxlintrc.json", "../../tooling/oxlint/frontend.json"],
+  "ignorePatterns": ["dist/**"]
+}
